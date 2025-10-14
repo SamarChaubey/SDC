@@ -9,9 +9,121 @@ import numpy as np
 import random
 import plotly.graph_objects as go
 
+
 # 1. Load MUJ campus graph
 G = ox.graph_from_place("Manipal University Jaipur, Rajasthan, India", network_type="walk")
-nodes, edges = ox.graph_to_gdfs(G)
+G_original = G
+# Cluster nearby nodes and contract them into single representative nodes
+def contract_spatial_clusters(G, threshold=0.00012):
+    """Group nodes that are within `threshold` (in degrees) of each other and
+    return a contracted undirected graph where each cluster becomes a node.
+    """
+    # build positions array
+    node_pos = {n: (d['x'], d['y']) for n, d in G.nodes(data=True)}
+    nodes_list = list(node_pos.keys())
+    coords = np.array([node_pos[n] for n in nodes_list])
+
+    # protect nodes that are simple chain nodes (degree <= 2) so we don't merge them
+    protected = {n for n in G.nodes() if G.degree(n) <= 2}
+    visited = set()
+    clusters = []
+    for i, n in enumerate(nodes_list):
+        if n in visited:
+            continue
+        # keep protected nodes as singletons to preserve neat adjacency structure
+        if n in protected:
+            clusters.append([n])
+            visited.add(n)
+            continue
+        # grow cluster with single-link (neighbors within threshold)
+        cluster = [n]
+        visited.add(n)
+        queue = [n]
+        while queue:
+            cur = queue.pop()
+            cx, cy = node_pos[cur]
+            # compare to all nodes (small graphs, acceptable)
+            for m in nodes_list:
+                if m in visited:
+                    continue
+                mx, my = node_pos[m]
+                # don't merge protected nodes into clusters
+                if m in protected:
+                    continue
+                if np.hypot(mx - cx, my - cy) <= threshold:
+                    visited.add(m)
+                    queue.append(m)
+                    cluster.append(m)
+        clusters.append(cluster)
+
+    # mapping from original node -> representative id
+    rep_map = {}
+    # use a MultiDiGraph so the contracted graph matches OSMnx expected graph type
+    Gc = nx.MultiDiGraph()
+    for ci, cluster in enumerate(clusters):
+        if len(cluster) == 1:
+            rep = cluster[0]
+        else:
+            rep = f"cluster_{ci}"
+        # compute centroid
+        xs = [node_pos[n][0] for n in cluster]
+        ys = [node_pos[n][1] for n in cluster]
+        Gc.add_node(rep, x=float(np.mean(xs)), y=float(np.mean(ys)), members=cluster)
+        for n in cluster:
+            rep_map[n] = rep
+
+    # add edges between representatives
+    for u, v, data in G.edges(data=True):
+        ru = rep_map.get(u, u)
+        rv = rep_map.get(v, v)
+        if ru == rv:
+            continue
+        length = data.get('length', 1)
+        # add an edge between representative nodes (allow multiedges)
+        Gc.add_edge(ru, rv, length=length, original_edge=(u, v))
+
+    return Gc, rep_map
+
+# contract with a reasonable threshold (tweakable)
+G, rep_map = contract_spatial_clusters(G, threshold=0.00012)
+# Ensure contracted graph has CRS (copied from original)
+if 'crs' not in G.graph:
+    G.graph['crs'] = G_original.graph.get('crs', 'EPSG:4326')
+# Try to use OSMnx helper; if networkx graph type causes a keys-related TypeError,
+# fall back to manual GeoDataFrame construction using geopandas + shapely.
+try:
+    nodes, edges = ox.graph_to_gdfs(G)
+except TypeError:
+    import geopandas as gpd
+    from shapely.geometry import Point, LineString
+    # build nodes gdf
+    nodes_records = []
+    for n, data in G.nodes(data=True):
+        nodes_records.append({'node': n, 'geometry': Point(data.get('x'), data.get('y'))})
+    nodes = gpd.GeoDataFrame(nodes_records).set_index('node')
+    # build edges gdf
+    edges_records = []
+    if G.is_multigraph():
+        for u, v, k, data in G.edges(keys=True, data=True):
+            geom = LineString([(G.nodes[u]['x'], G.nodes[u]['y']), (G.nodes[v]['x'], G.nodes[v]['y'])])
+            rec = {'u': u, 'v': v, 'geometry': geom}
+            rec.update({k: v for k, v in data.items()})
+            edges_records.append(rec)
+    else:
+        for u, v, data in G.edges(data=True):
+            geom = LineString([(G.nodes[u]['x'], G.nodes[u]['y']), (G.nodes[v]['x'], G.nodes[v]['y'])])
+            rec = {'u': u, 'v': v, 'geometry': geom}
+            rec.update({k: v for k, v in data.items()})
+            edges_records.append(rec)
+    edges = gpd.GeoDataFrame(edges_records)
+    # set crs if available
+    crs_val = G.graph.get('crs', 'EPSG:4326')
+    try:
+        nodes.set_crs(crs_val, inplace=True)
+        edges.set_crs(crs_val, inplace=True)
+    except Exception:
+        # ignore CRS set failures
+        pass
 
 # --- Interactive Plotly Node Reference Map ---
 fig_plotly = go.Figure()
