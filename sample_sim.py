@@ -180,8 +180,8 @@ ctx.add_basemap(ax, crs=edges.crs.to_string(), source=ctx.providers.OpenStreetMa
 ax.set_title("Campus Civic Sandbox - MUJ Walking Simulation", fontsize=16)
 
 # Pick start/end from reference numbers
-start_ref = 67
-end_ref = 72
+start_ref = 40
+end_ref = 43
 num_agents = 8
 nodes_list = list(G.nodes)
 
